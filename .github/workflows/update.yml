@@ -1,0 +1,43 @@
+name: 每日更新台股樂園
+on:
+  schedule:
+    - cron: '37 13 * * 1-5'   # 台北 21:37，週一到週五（含融資券）
+    - cron: '17 0 * * 2-6'    # 台北 08:17，週二到週六（補抓與美股、商品）
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [market.json, template.html, update.py]
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: update
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 抓資料並產生網頁
+        run: python update.py
+        env:
+          TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
+      - name: 儲存最新數據
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data.json market.json
+          git diff --cached --quiet || (git commit -m "每日數據更新" && git pull --rebase && git push)
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      - name: 有資料沒抓到就通知
+        run: if [ -s problems.txt ]; then cat problems.txt; exit 1; fi
