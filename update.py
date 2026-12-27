@@ -1,12 +1,12 @@
 """VIGA5168 台股樂園：每日抓資料並產生 _site/index.html
 官方來源：臺灣證券交易所、臺灣期貨交易所。只用 Python 內建套件。
 任何一項抓不到，就保留上一次的數據與日期，不會留空白。"""
-import csv, datetime as dt, html, io, json, os, pathlib, re, time, urllib.parse, urllib.request
+import datetime as dt, html, json, os, pathlib, re, time, urllib.parse, urllib.request
 
 ROOT = pathlib.Path(__file__).parent
 TODAY = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
 TWSE = 'https://www.twse.com.tw/rwd/zh/'
-TAIFEX = 'https://www.taifex.com.tw/cht/3/'
+TAIFEX = 'https://openapi.taifex.com.tw/v1/'   # 期交所官方 OpenAPI
 TOP = 48                                   # 個股清單取成交金額前幾名
 EXTRA = ['2330', '2317', '0050', '6446', '2891', '2881', '2454', '2308']   # 一定保留的個股
 HIS = {'台積電': '2330', '鴻海': '2317', '聯發科': '2454', '台達電': '2308', '富邦金': '2881', '元大台灣50': '0050'}
@@ -32,6 +32,18 @@ def twse(path, **q):
     if j.get('stat') != 'OK':
         raise LookupError(f'{path} {q} 沒有資料：{j.get("stat")}')
     return j
+
+
+def taifex(name):
+    rows = json.loads(fetch(TAIFEX + name).decode('utf-8-sig'))
+    if not rows:
+        raise LookupError(f'期交所 {name} 沒有資料')
+    return rows
+
+
+def iso_date(s):
+    d = re.sub(r'\D', '', str(s))
+    return f'{d[:4]}-{d[4:6]}-{d[6:8]}'
 
 
 num = lambda s: float(re.sub(r'[,\s+]', '', str(s)))
@@ -164,30 +176,33 @@ def update_margin(S, cal):
 
 
 def update_futures(S, cal):
-    days = [r[0] for r in cal][-5:]
-    f = lambda d: d.replace('-', '/')
-    raw = fetch(TAIFEX + 'futContractsDateDown?' + urllib.parse.urlencode(
-        dict(queryStartDate=f(days[0]), queryEndDate=f(days[-1]), commodityId='TXF')))
-    try:
-        text = raw.decode('utf-8-sig')
-    except UnicodeDecodeError:
-        text = raw.decode('cp950')
-    rows = [[r['日期'].strip().replace('/', '-'), int(num(r['多方未平倉口數'])), int(num(r['空方未平倉口數']))]
-            for r in csv.DictReader(io.StringIO(text))
-            if r['身份別'].strip().startswith('外資') and r['商品名稱'].strip() == '臺股期貨']
-    if not rows:
-        raise LookupError('期交所沒有回傳外資資料')
-    S['fx'] = sorted(rows)[-5:]
+    """OpenAPI 只提供最新一日，所以逐日累積，保留最近五日"""
+    rows = {r[0]: r for r in S['fx']}
+    hit = [r for r in taifex('MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate')
+           if r['ContractCode'].strip() in ('臺股期貨', 'TXF', 'TX') and r['Item'].strip().startswith(('外資', 'FINI'))]
+    if not hit:
+        raise LookupError('期交所沒有回傳外資台股期貨資料')
+    for r in hit:
+        d = iso_date(r['Date'])
+        rows[d] = [d, int(num(r['OpenInterest(Long)'])), int(num(r['OpenInterest(Short)']))]
+    S['fx'] = [rows[k] for k in sorted(rows)][-5:]
+    last = cal[-1][0]
+    if S['fx'][-1][0] < last < TODAY.isoformat():
+        raise LookupError(f'{last} 外資台指期隔天仍抓不到')
 
 
 # ---------- 匯率、美股、商品 ----------
 def update_twd(M):
-    page = re.sub(r'<!--.*?-->', '', html.unescape(fetch(TAIFEX + 'dailyFXRate').decode('utf-8', 'replace')), flags=re.S)
-    rows = sorted(set(re.findall(r'(20\d\d/\d\d/\d\d)\s*</td>\s*<td[^>]*>\s*([\d.]+)', page)))
-    if len(rows) < 2:
-        raise LookupError('匯率表格式有變')
+    rows = sorted((iso_date(r['Date']), float(r['USD/NTD'])) for r in taifex('DailyForeignExchangeRates')
+                  if re.fullmatch(r'[\d.]+', str(r['USD/NTD']).strip()))
     c = next(x for x in M['cm'] if x['k'] == 'twd')
-    c.update(p=float(rows[-2][1]), c=float(rows[-1][1]), t=md(rows[-1][0].replace('/', '-')) + ' 收盤')
+    d, now = rows[-1]
+    label = md(d) + ' 收盤'
+    if len(rows) > 1:
+        c['p'] = rows[-2][1]
+    elif c['t'] != label:                  # 只回傳一日時，用上次的收盤當前一日
+        c['p'] = c['c']
+    c.update(c=now, t=label)
 
 
 def update_licensed(M, key):
